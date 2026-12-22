@@ -2,8 +2,18 @@ name: Build Berserk Kernel v2
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Build and publish the current PKGBUILD even if CachyOS has no new version (bump pkgrel first)"
+        type: boolean
+        default: false
   schedule:
     - cron: "0 */6 * * *"
+
+# A manual run and a scheduled run must not publish at the same time
+concurrency:
+  group: berserk-kernel-v2
+  cancel-in-progress: false
 
 jobs:
   check-and-build:
@@ -34,6 +44,8 @@ jobs:
 
       - name: Check upstream CachyOS version
         id: check
+        env:
+          FORCE: ${{ inputs.force }}
         run: |
           # Pull CachyOS PKGBUILD and extract _major, _minor, _tagrel
           CACHY_PKGBUILD=$(curl -fsSL \
@@ -62,12 +74,21 @@ jobs:
 
           if [ "$UPSTREAM" != "$CURRENT" ]; then
             echo "changed=true" >> $GITHUB_OUTPUT
+            echo "build=true" >> $GITHUB_OUTPUT
+            echo "message=chore: bump to $UPSTREAM" >> $GITHUB_OUTPUT
+          elif [ "$FORCE" = "true" ]; then
+            # Same version: keep our pkgrel
+            CUR_PKGREL=$(awk -F= '/^pkgrel=/{print $2; exit}' source/PKGBUILD)
+            echo "changed=false" >> $GITHUB_OUTPUT
+            echo "build=true" >> $GITHUB_OUTPUT
+            echo "message=chore: rebuild $CURRENT (pkgrel $CUR_PKGREL)" >> $GITHUB_OUTPUT
           else
             echo "changed=false" >> $GITHUB_OUTPUT
+            echo "build=false" >> $GITHUB_OUTPUT
           fi
 
       - name: Checkout mirror repo
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.build == 'true'
         uses: actions/checkout@v4
         with:
           repository: berserkarch/berserkarch-kernel
@@ -75,7 +96,7 @@ jobs:
           path: mirror
 
       - name: Import GPG key
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.build == 'true'
         env:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
@@ -105,7 +126,7 @@ jobs:
           sed -i "s/^pkgrel=.*/pkgrel=1/" PKGBUILD
 
       - name: Restore ccache
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.build == 'true'
         uses: actions/cache@v4
         with:
           path: ~/.cache/ccache
@@ -114,7 +135,7 @@ jobs:
             ccache-kernel-
 
       - name: Build in Docker
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.build == 'true'
         run: |
           rm -f source/*.pkg.tar.zst source/*.pkg.tar.zst.sig
           mkdir -p $HOME/.cache/ccache
@@ -131,16 +152,31 @@ jobs:
               cd /build && \
               su builder -c 'export CCACHE_DIR=/home/builder/.ccache && \
                              export PATH=/usr/lib/ccache/bin:\$PATH && \
+                             gpg --import keys/pgp/*.asc && \
                              updpkgsums && \
-                             makepkg -s --noconfirm --skippgpcheck --cleanbuild'
+                             makepkg -s --noconfirm --cleanbuild'
             "
 
       - name: Fix package ownership
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.build == 'true'
         run: sudo chown -R $USER:$USER source/
 
+      # A kernel that doesn't boot stops here: nothing is signed or published
+      - name: Boot test
+        if: steps.check.outputs.build == 'true'
+        timeout-minutes: 20
+        run: |
+          pkg=$(ls source/berserk-kernel-[0-9]*.pkg.tar.zst)
+          docker run --rm \
+            -v "$PWD/source":/build:ro \
+            berserkarch/berserkarch:base-devel \
+            bash -c "
+              pacman -Syu --noconfirm --needed qemu-system-x86 cpio && \
+              bash /build/ci/boot-test.sh /build/$(basename "$pkg")
+            "
+
       - name: Sign packages
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.build == 'true'
         env:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
@@ -155,7 +191,7 @@ jobs:
           done
 
       - name: Update pacman repo database
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.build == 'true'
         env:
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
@@ -186,7 +222,7 @@ jobs:
           sudo chown -R $USER:$USER mirror/
 
       - name: Upload to R2
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.build == 'true'
         env:
           CF_AKI: ${{ secrets.CF_AKI }}
           CF_SAK: ${{ secrets.CF_SAK }}
@@ -203,21 +239,29 @@ jobs:
           rclone sync mirror/x86_64/ r2:/${CF_NAME}/x86_64/ --progress
 
       - name: Commit and push mirror
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.build == 'true'
         working-directory: mirror
         run: |
           git config user.name  "berserk-bot"
           git config user.email "bot@berserkarch.org"
           git add x86_64/
-          git commit -m "chore: bump to ${{ steps.check.outputs.upstream }}"
-          git push
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+          else
+            git commit -m "${{ steps.check.outputs.message }}"
+            git push
+          fi
 
       - name: Commit and push source
-        if: steps.check.outputs.changed == 'true'
+        if: steps.check.outputs.build == 'true'
         working-directory: source
         run: |
           git config user.name  "berserk-bot"
           git config user.email "bot@berserkarch.org"
           git add PKGBUILD
-          git commit -m "chore: bump to ${{ steps.check.outputs.upstream }}"
-          git push
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+          else
+            git commit -m "${{ steps.check.outputs.message }}"
+            git push
+          fi
