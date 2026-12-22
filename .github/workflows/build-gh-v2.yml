@@ -148,7 +148,7 @@ jobs:
               pacman -S --noconfirm --needed ccache pacman-contrib rust rust-bindgen && \
               useradd -m builder && \
               echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder && \
-              chown -R builder /build /home/builder/.ccache && \
+              chown -R builder /build /home/builder && \
               cd /build && \
               su builder -c 'export CCACHE_DIR=/home/builder/.ccache && \
                              export PATH=/usr/lib/ccache/bin:\$PATH && \
